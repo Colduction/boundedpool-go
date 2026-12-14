@@ -1,129 +1,123 @@
-// Package boundedpool provides an exact-capacity object pool with bounded
-// atomic probes and quiescent shutdown.
+// Package boundedpool provides a concurrent object pool with exact idle
+// capacity, bounded atomic probes and quiescent shutdown.
 //
-// Unlike [sync.Pool], [Pool] retains at most its configured idle capacity.
-// [Pool.TryGet] and [Pool.TryPut] use bounded atomic probes. A TryGet miss
-// calls the factory supplied to [New]. Without [WithHookOnPut], retained
-// hits and TryPut run no caller code or allocations.
-// [Pool.Close] rejects new operations and returns retained items.
-//
-// [sync.Pool]: https://pkg.go.dev/sync#Pool
+// [Pool.TryPut] retains idle items across garbage collections. [Pool.TryGet]
+// reuses them automatically and calls the factory only on a miss.
 package boundedpool
 
 import (
 	"errors"
 	"math/bits"
+	"math/rand/v2"
+	"reflect"
 	"runtime"
+	"sync"
 	"sync/atomic"
 )
 
-// defaultShardFactor is multiplied by [runtime.GOMAXPROCS] to select shard count.
-const defaultShardFactor = 2
-
 const (
-	slotsPerShard = 64
-	maxPowerOfTwo = 1 << (bits.UintSize - 2)
-)
-
-const (
-	slotEmpty uint32 = iota
-	slotFull
-	slotBusy
-	slotClosed
-)
-
-const (
-	poolClosed uint32 = iota
-	poolOpen
-	poolClosing
+	slotsPerShard   = 64
+	minPaddedWidth  = 4
+	fullLineWidth   = 16
+	smallShardLimit = 16
 )
 
 var (
-	// ErrInvalidCapacity is returned by [New] for a non-positive capacity.
-	ErrInvalidCapacity = errors.New("boundedpool: capacity must be positive")
+	// ErrInvalidCapacity means the capacity is non-positive or the required
+	// storage exceeds the address space.
+	ErrInvalidCapacity = errors.New("boundedpool: invalid capacity")
 
-	// ErrInvalidFactory is returned by [New] for a nil factory.
+	// ErrInvalidFactory means the factory passed to [New] is nil.
 	ErrInvalidFactory = errors.New("boundedpool: factory must not be nil")
 
-	// ErrInvalidOption is returned by [New] when an [Option] is nil or rejects
-	// its value.
+	// ErrInvalidOption means an [Option] is nil or invalid for this pool.
 	ErrInvalidOption = errors.New("boundedpool: invalid option")
 
-	// ErrUnavailable means [Pool.TryPut] found no slot during its bounded probe.
-	// A rejected item remains owned by the caller.
+	// ErrNilItem means a caller or factory supplied a nil item, including
+	// a typed nil stored in an interface.
+	ErrNilItem = errors.New("boundedpool: nil item")
+
+	// ErrUnavailable means [Pool.TryPut] won no slot during its bounded scan.
 	ErrUnavailable = errors.New("boundedpool: unavailable")
 
-	// ErrClosed means shutdown rejected the operation. A rejected [Pool.TryPut]
-	// leaves ownership with the caller.
+	// ErrClosed means shutdown rejected the operation.
 	ErrClosed = errors.New("boundedpool: closed")
 )
 
 // Option configures a [Pool] created by [New].
 type Option func(*poolConfig) error
 
-// poolConfig collects options before storage allocation.
 type poolConfig struct {
+	hookOnPut   any
 	shardFactor int
 	numShards   int
-	hookOnPut   any
 }
 
-// Pool is an exact-capacity object pool safe for concurrent use.
+// Pool is a concurrent object pool. Capacity bounds idle items only.
+// The zero value is closed with zero capacity. Do not copy a pool
+// returned by [New].
 //
-// Successful [Pool.TryGet] and [Pool.TryPut] calls transfer exclusive
-// ownership. A failed [Pool.TryPut] leaves ownership with the caller. Do not
-// reuse an item after successful TryPut, put one item twice, or copy a Pool
-// after first use. Factories and callers must not supply nil items. Use
-// pointers for T values containing non-copyable state.
+// A successful get or put transfers exclusive ownership. A failed put
+// leaves the item with the caller. Never put the same item twice or use
+// it after a successful put. Use pointers for non-copyable values.
 //
-// Factories and put hooks must not panic. Recovering such a panic
-// leaves an in-progress operation that prevents [Pool.Close] from completing.
+// Empty slots and retained items occupy disjoint bitmaps in each shard.
+// Clearing the bit gives one operation exclusive access until it publishes
+// a bit again. [Pool.Close] seals admission and collects both sets of bits,
+// waiting for outstanding owners before reusing the storage. The winning
+// closer registers each wait before rechecking the shard or factory count.
+// One signal per wait suffices because every wakeup rechecks the condition.
 //
-// The zero value is closed with zero capacity.
+// A long search restores preference for the first slot. After a miss a
+// single caller can check the empty bitmaps to restore first-slot-only
+// searches. Puts outside that slot mark a wider search as necessary before
+// publication. Clearing the check flag preserves any such concurrent mark.
+//
+// The reservation step adapts Algorithm 6 of [DynaSOAr] (Springer and
+// Masuhara, 2019) to two disjoint sets and bounded probes.
+//
+// [DynaSOAr]: https://doi.org/10.4230/LIPIcs.ECOOP.2019.17
 type Pool[T any] struct {
 	storage   atomic.Pointer[poolStorage[T]]
-	closeDone chan struct{}
+	closeDone sync.WaitGroup
 	cap       int
 	shards    int
-	state     atomic.Uint32
+	kind      reflect.Kind
 }
 
-// poolStorage owns pool slots and synchronization state.
 type poolStorage[T any] struct {
-	factory              func() T
-	hookOnPut            func(T)
-	wake                 chan struct{}
-	shards               []poolShard
-	states               []atomic.Uint32
-	items                []T
-	getCursor, putCursor cursor
-	shardMask            int
-	shardShift           int
-	creating             atomic.Int64
-	closing              atomic.Bool
+	factory   func() T
+	hookOnPut func(T)
+	shards    []poolShard
+	items     []T
+	creating  atomic.Int64
+	extra     int
+	wake      sync.WaitGroup
+	waiting   atomic.Bool
+	mode      atomic.Uint32
+	width     uint8
+	shift     uint8
+	parallel  bool
 }
 
-// cursor isolates its counter from adjacent counters to avoid false sharing.
-type cursor struct {
-	value atomic.Uint64
-	_     [120]byte
-}
+const (
+	empty = iota
+	full
+)
 
-// poolShard identifies a contiguous range of at most 64 slots.
-type poolShard struct {
-	base int
-	size int
-}
+const (
+	scanAll uint32 = 1 << iota
+	distribute
+	checkingEmpty
+	firstOnly   = 0
+	randomStart = scanAll | distribute
+)
 
-func defaultConfig() poolConfig {
-	return poolConfig{shardFactor: defaultShardFactor}
-}
+type poolShard [2]atomic.Uint64
 
-// WithShardFactor sets the shard-count target to factor times
-// [runtime.GOMAXPROCS]. [WithNumShards] takes precedence.
-//
-// The final count is a power of two, capped by capacity, and raised when
-// needed to keep each shard at most 64 slots.
+// WithShardFactor requests factor times [runtime.GOMAXPROCS] shards.
+// The factor must be positive and defaults to 2. [WithNumShards] takes
+// precedence.
 func WithShardFactor(factor int) Option {
 	return func(c *poolConfig) error {
 		if factor <= 0 {
@@ -134,10 +128,9 @@ func WithShardFactor(factor int) Option {
 	}
 }
 
-// WithNumShards requests a shard count.
-//
-// The final count is a power of two, capped by capacity, and raised when
-// needed to keep each shard at most 64 slots.
+// WithNumShards requests a positive shard count. [New] rounds the target
+// up to a power of two, caps it at the largest power of two within capacity
+// and ensures each shard holds at most 64 items.
 func WithNumShards(numShards int) Option {
 	return func(c *poolConfig) error {
 		if numShards <= 0 {
@@ -148,17 +141,18 @@ func WithNumShards(numShards int) Option {
 	}
 }
 
-// WithHookOnPut sets hook to run on each item accepted by
-// [Pool.TryPut], before the item becomes available to [Pool.TryGet]. Typical
-// uses include resetting, clearing, or resizing pointer-backed values.
+// WithHookOnPut runs hook after [Pool.TryPut] reserves a slot and before
+// publishing the item. Rejected puts skip the hook. A hook can reset or
+// resize pointer-backed values. It must be non-nil, match the item type,
+// support concurrent calls and never call [Pool.Close] on the same pool.
+// The last valid hook replaces earlier hooks.
 //
-// Hook may run concurrently and controls its own blocking and allocations.
-// It must not panic or call methods on the same pool. TryPut does not call it
-// when returning [ErrUnavailable] or [ErrClosed]. An option created for a type
-// other than the pool's T causes [New] to return [ErrInvalidOption].
+// If the hook panics or calls [runtime.Goexit], the slot is released.
+// The caller retains ownership, including any changes made by the hook.
+// Panics propagate to the caller.
 func WithHookOnPut[T any](hook func(T)) Option {
 	return func(c *poolConfig) error {
-		if hook == nil {
+		if _, ok := c.hookOnPut.(func(T)); !ok || hook == nil {
 			return ErrInvalidOption
 		}
 		c.hookOnPut = hook
@@ -166,59 +160,26 @@ func WithHookOnPut[T any](hook func(T)) Option {
 	}
 }
 
-func nextPowerOfTwo(n int) int {
-	if n <= 1 {
-		return 1
+func storageLimit() uint64 {
+	switch {
+	case runtime.GOARCH == "wasm":
+		return 1<<32 - 1
+	case runtime.GOARCH == "mips" || runtime.GOARCH == "mipsle":
+		return 1<<31 - 1
+	case runtime.GOOS == "ios" && runtime.GOARCH == "arm64":
+		return 1<<40 - 1
 	}
-	if n&(n-1) == 0 {
-		return n
-	}
-	if n > maxPowerOfTwo {
-		return maxPowerOfTwo
-	}
-	return 1 << bits.Len(uint(n-1))
+	return 1<<min(bits.UintSize, 48) - 1
 }
 
-func prevPowerOfTwo(n int) int {
-	if n <= 1 {
-		return 1
-	}
-	return 1 << (bits.Len(uint(n)) - 1)
-}
-
-func shardTarget(shardFactor int) int {
-	gomaxprocs := runtime.GOMAXPROCS(0)
-	if shardFactor > maxPowerOfTwo/gomaxprocs {
-		return maxPowerOfTwo
-	}
-	return gomaxprocs * shardFactor
-}
-
-func chooseNumShards(capacity int, cfg poolConfig) int {
-	target := cfg.numShards
-	if target == 0 {
-		target = shardTarget(cfg.shardFactor)
-	}
-	minimum := 1 + (capacity-1)/slotsPerShard
-	if target < minimum {
-		target = minimum
-	}
-	numShards := nextPowerOfTwo(target)
-	if numShards > capacity {
-		numShards = prevPowerOfTwo(capacity)
-	}
-	return numShards
-}
-
-// New returns an exact-capacity [Pool] configured by opts. Factory creates a
-// value when [Pool.TryGet] finds no retained item. It must be safe for
-// concurrent calls, must not panic, and must return a usable, non-nil value
-// whenever T can be nil.
+// New allocates a [Pool] with room for exactly capacity idle items.
+// It returns [ErrInvalidCapacity] for non-positive or unaddressable sizes,
+// [ErrInvalidFactory] for a nil factory and [ErrInvalidOption] for a nil
+// or invalid option. Callers must budget memory for all slots up front.
 //
-// Factory must not call methods on the same pool. New returns
-// [ErrInvalidCapacity] for non-positive capacity, [ErrInvalidFactory] for a
-// nil factory, [ErrInvalidOption] for a nil option, and propagates errors
-// returned by options.
+// The factory must support concurrent calls and produce usable, non-nil
+// items. It must never call [Pool.Close] on the same pool. A panic
+// propagates after the pool releases its factory reservation.
 func New[T any](capacity int, factory func() T, opts ...Option) (*Pool[T], error) {
 	if capacity <= 0 {
 		return nil, ErrInvalidCapacity
@@ -226,233 +187,326 @@ func New[T any](capacity int, factory func() T, opts ...Option) (*Pool[T], error
 	if factory == nil {
 		return nil, ErrInvalidFactory
 	}
-	cfg := defaultConfig()
-	for _, opt := range opts {
-		if opt == nil {
-			return nil, ErrInvalidOption
+	var hook func(T)
+	factor, target := 2, 0
+	if len(opts) != 0 {
+		cfg := poolConfig{shardFactor: factor, hookOnPut: hook}
+		for _, opt := range opts {
+			if opt == nil {
+				return nil, ErrInvalidOption
+			}
+			if err := opt(&cfg); err != nil {
+				return nil, err
+			}
 		}
-		if err := opt(&cfg); err != nil {
-			return nil, err
+		hook = cfg.hookOnPut.(func(T))
+		target = cfg.numShards
+		factor = cfg.shardFactor
+	}
+	procs := runtime.GOMAXPROCS(0)
+	if target == 0 {
+		target = capacity
+		if factor <= capacity/procs {
+			target = factor * procs
 		}
 	}
-	hookOnPut, ok := cfg.hookOnPut.(func(T))
-	if cfg.hookOnPut != nil && !ok {
-		return nil, ErrInvalidOption
+	target = max(target, 1+(capacity-1)/slotsPerShard)
+	n := 1 << min(bits.Len(uint(target-1)), bits.Len(uint(capacity))-1)
+	size, extra := capacity/n, capacity&(n-1)
+	var shift uint8
+	if n > 1 && (size >= fullLineWidth || size >= minPaddedWidth && n <= smallShardLimit) {
+		shift = 2
+	} else if n > 1 && size >= minPaddedWidth {
+		shift = 1
 	}
-	numShards := chooseNumShards(capacity, cfg)
+	itemType := reflect.TypeFor[T]()
+	limit := storageLimit()
+	shardBytes := uint64(reflect.TypeFor[poolShard]().Size())
+	count := n << shift
+	if uint64(count) > limit/shardBytes || uint64(itemType.Size()) > (limit-uint64(count)*shardBytes)/uint64(capacity) {
+		return nil, ErrInvalidCapacity
+	}
 	ps := &poolStorage[T]{
-		factory:    factory,
-		hookOnPut:  hookOnPut,
-		shards:     make([]poolShard, numShards),
-		states:     make([]atomic.Uint32, capacity),
-		items:      make([]T, capacity),
-		wake:       make(chan struct{}, 1),
-		shardMask:  numShards - 1,
-		shardShift: bits.TrailingZeros(uint(numShards)),
+		factory:   factory,
+		hookOnPut: hook,
+		shards:    make([]poolShard, count),
+		width:     uint8(size),
+		extra:     extra,
+		shift:     shift,
+		parallel:  n > 1 && procs > 1,
+		items:     make([]T, capacity),
 	}
-	baseCapacity, extraCapacity := capacity/numShards, capacity&(numShards-1)
-	var base int
-	for i := range ps.shards {
-		shardCapacity := baseCapacity
-		if i < extraCapacity {
-			shardCapacity++
+	for i := range n {
+		width := size
+		if i < extra {
+			width++
 		}
-		ps.shards[i].base = base
-		ps.shards[i].size = shardCapacity
-		base += shardCapacity
+		ps.shards[i<<shift][empty].Store(uint64(1)<<width - 1)
 	}
-	p := &Pool[T]{
-		closeDone: make(chan struct{}),
-		cap:       capacity,
-		shards:    numShards,
-	}
+	p := &Pool[T]{cap: capacity, shards: n, kind: itemType.Kind()}
+	p.closeDone.Add(1)
 	p.storage.Store(ps)
-	p.state.Store(poolOpen)
 	return p, nil
 }
 
-func (ps *poolStorage[T]) notifyClose() {
-	if ps.closing.Load() {
-		select {
-		case ps.wake <- struct{}{}:
-		default:
+func (ps *poolStorage[T]) claim(src int) (*poolShard, uint64, int) {
+	mode := ps.mode.Load()
+	budget := len(ps.items)
+	if mode != randomStart {
+		shard := &ps.shards[0]
+		word := &shard[src]
+		if len(ps.items) == 1 {
+			if word.Load() == 0 {
+				return nil, 0, 0
+			}
+			return shard, word.Swap(0), 0
 		}
+		if word.Load()&1 != 0 && word.And(^uint64(1))&1 != 0 {
+			return shard, 1, 0
+		}
+		if mode == firstOnly && src == full {
+			return nil, 0, 0
+		}
+		budget--
+	}
+	n := len(ps.shards) >> ps.shift
+	next, step := 0, 1
+	if n > 1 {
+		r := rand.Uint64()
+		next = int(r) & (n - 1)
+		step = int(r>>32)&(n-1) | 1
+	}
+	limit := n
+	if mode == randomStart && src == empty {
+		limit = min(len(ps.items), 2*n+n/4)
+	}
+	for probe, index := 0, next; probe < limit; probe, index = probe+1, (index+step)&(n-1) {
+		shard := &ps.shards[index<<ps.shift]
+		word := &shard[src]
+		old := word.Load()
+		candidates := old
+		if candidates == 0 {
+			continue
+		}
+		if mode != randomStart && index == 0 {
+			candidates &^= 1
+		}
+		for candidates != 0 {
+			bit := candidates & -candidates
+			if word.CompareAndSwap(old, old&^bit) {
+				if src == full && mode == scanAll && ps.parallel {
+					ps.mode.CompareAndSwap(scanAll, randomStart)
+				} else if src == full && mode == randomStart && probe >= n/2 {
+					ps.mode.CompareAndSwap(randomStart, scanAll)
+				}
+				return shard, bit, index*int(ps.width) + min(index, ps.extra) + bits.TrailingZeros64(bit)
+			}
+			budget--
+			if budget == 0 {
+				return nil, 0, 0
+			}
+			old = word.Load()
+			candidates &= old
+		}
+	}
+	if src == full && mode&checkingEmpty == 0 && n > 1 && ps.mode.CompareAndSwap(mode, checkingEmpty) {
+		var free int
+		for i := range n {
+			free += bits.OnesCount64(ps.shards[i<<ps.shift][empty].Load())
+		}
+		if free == len(ps.items) {
+			ps.mode.And(^checkingEmpty)
+		} else {
+			ps.mode.Store(scanAll)
+		}
+	}
+	return nil, 0, 0
+}
+
+func (ps *poolStorage[T]) notifyClose() {
+	if ps.waiting.Load() {
+		ps.signal()
 	}
 }
 
-func (ps *poolStorage[T]) create() (T, error) {
-	var zero T
-	ps.creating.Add(1)
-	if ps.closing.Load() {
-		ps.creating.Add(-1)
-		ps.notifyClose()
-		return zero, ErrClosed
+func (ps *poolStorage[T]) signal() {
+	if ps.waiting.Swap(false) {
+		ps.wake.Done()
 	}
-	item := ps.factory()
-	ps.creating.Add(-1)
+}
+
+func (ps *poolStorage[T]) wait(shard *poolShard) {
+	ps.wake.Add(1)
+	ps.waiting.Store(true)
+	if shard == nil && ps.creating.Load() == 0 ||
+		shard != nil && shard[empty].Load()|shard[full].Load() != 0 {
+		ps.signal()
+	}
+	ps.wake.Wait()
+}
+
+func canBeNil(kind reflect.Kind) bool {
+	switch kind {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice, reflect.UnsafePointer:
+		return true
+	}
+	return false
+}
+
+func nilItem(item any) bool {
+	v := reflect.ValueOf(item)
+	return !v.IsValid() || canBeNil(v.Kind()) && v.IsNil()
+}
+
+// TryGet automatically reuses an idle item or calls the factory on a miss.
+// A factory call can block or allocate. [ErrClosed] returns the
+// zero value without calling the factory. A nil factory result returns the
+// zero value and [ErrNilItem].
+func (p *Pool[T]) TryGet() (item T, err error) {
+	ps := p.storage.Load()
+	if ps == nil {
+		return item, ErrClosed
+	}
+	shard, bit, index := ps.claim(full)
+	if bit == 0 {
+		return p.create(ps)
+	}
+	if p.storage.Load() == nil {
+		shard[full].Or(bit)
+		ps.notifyClose()
+		return item, ErrClosed
+	}
+	item, ps.items[index] = ps.items[index], item
+	shard[empty].Or(bit)
 	ps.notifyClose()
 	return item, nil
 }
 
-// TryGet removes an idle item when one is available.
-//
-// A nil error gives the caller exclusive ownership of the result. If no
-// retained item is won during the bounded scan, TryGet calls the factory
-// supplied to [New]. Factory calls may run concurrently and control their own
-// blocking and allocations, but must not panic. [ErrClosed] returns T's zero
-// value without calling the factory.
-func (p *Pool[T]) TryGet() (T, error) {
+func (p *Pool[T]) create(ps *poolStorage[T]) (T, error) {
 	var zero T
-	ps := p.storage.Load()
-	if ps == nil {
-		return zero, ErrClosed
-	}
-	if ps.closing.Load() {
-		return zero, ErrClosed
-	}
-	ticket := ps.getCursor.value.Add(1) - 1
-	start := int(ticket) & ps.shardMask
-	offset := int(ticket>>uint(ps.shardShift)) & (slotsPerShard - 1)
-	for i := range ps.shards {
-		shardIndex := (start + i) & ps.shardMask
-		shard := &ps.shards[shardIndex]
-		position := (offset + i) % shard.size
-		for range shard.size {
-			index := shard.base + position
-			if ps.states[index].Load() == slotFull && ps.states[index].CompareAndSwap(slotFull, slotBusy) {
-				if ps.closing.Load() {
-					ps.states[index].Store(slotFull)
-					ps.notifyClose()
-					return zero, ErrClosed
-				}
-				item := ps.items[index]
-				ps.items[index] = zero
-				ps.states[index].Store(slotEmpty)
-				ps.notifyClose()
-				return item, nil
-			}
-			position++
-			if position == shard.size {
-				position = 0
-			}
+	ps.creating.Add(1)
+	defer func() {
+		if ps.creating.Add(-1) == 0 {
+			ps.notifyClose()
 		}
-	}
-	if ps.closing.Load() {
+	}()
+	if p.storage.Load() == nil {
 		return zero, ErrClosed
 	}
-	return ps.create()
+	item := ps.factory()
+	if canBeNil(p.kind) && nilItem(item) {
+		return zero, ErrNilItem
+	}
+	return item, nil
 }
 
-// TryPut retains item when a slot is available.
+// TryPut transfers item to the pool on success. It returns [ErrUnavailable]
+// if the bounded scan wins no slot or [ErrClosed] if shutdown rejected the
+// call. An open pool rejects nil items with [ErrNilItem] before calling
+// the hook. Errors leave the item with the caller.
 //
-// A nil error transfers exclusive ownership to the pool. [ErrUnavailable]
-// means no slot was won during the bounded scan; [ErrClosed] means shutdown
-// rejected the call. Both errors leave ownership with the caller. Without
-// [WithHookOnPut], TryPut runs no caller code or allocations. Item must
-// be usable and non-nil whenever T can be nil.
+// Under contention the scan can revisit shard bitmaps to find newly
+// released slots. It attempts at most [Pool.Cap] individual claims.
 func (p *Pool[T]) TryPut(item T) error {
+	if p.storage.Load() == nil {
+		return ErrClosed
+	}
+	return p.put(item)
+}
+
+func (p *Pool[T]) put(item T) error {
+	if p.kind == reflect.Pointer {
+		var zero T
+		if any(item) == any(zero) {
+			return ErrNilItem
+		}
+	} else if canBeNil(p.kind) && nilItem(item) {
+		return ErrNilItem
+	}
 	ps := p.storage.Load()
 	if ps == nil {
 		return ErrClosed
 	}
-	if ps.closing.Load() {
+	shard, bit, index := ps.claim(empty)
+	if p.storage.Load() == nil {
+		if bit != 0 {
+			shard[empty].Or(bit)
+			ps.notifyClose()
+		}
 		return ErrClosed
 	}
-	ticket := ps.putCursor.value.Add(1) - 1
-	start := int(ticket) & ps.shardMask
-	offset := int(ticket>>uint(ps.shardShift)) & (slotsPerShard - 1)
-	for i := range ps.shards {
-		shardIndex := (start + i) & ps.shardMask
-		shard := &ps.shards[shardIndex]
-		position := (offset + i) % shard.size
-		for range shard.size {
-			index := shard.base + position
-			if ps.states[index].Load() == slotEmpty && ps.states[index].CompareAndSwap(slotEmpty, slotBusy) {
-				if ps.closing.Load() {
-					ps.states[index].Store(slotEmpty)
-					ps.notifyClose()
-					return ErrClosed
-				}
-				if ps.hookOnPut != nil {
-					ps.hookOnPut(item)
-				}
-				ps.items[index] = item
-				ps.states[index].Store(slotFull)
+	if bit == 0 {
+		return ErrUnavailable
+	}
+	if ps.hookOnPut != nil {
+		defer func() {
+			if bit != 0 {
+				shard[empty].Or(bit)
 				ps.notifyClose()
-				return nil
 			}
-			position++
-			if position == shard.size {
-				position = 0
-			}
-		}
+		}()
+		ps.hookOnPut(item)
 	}
-	if ps.closing.Load() {
-		return ErrClosed
+	ps.items[index] = item
+	if index != 0 && ps.mode.Load()&scanAll == 0 {
+		ps.mode.Or(scanAll)
 	}
-	return ErrUnavailable
+	shard[full].Or(bit)
+	bit = 0
+	ps.notifyClose()
+	return nil
 }
 
-func (ps *poolStorage[T]) drain() []T {
-	var count int
-	for i := range ps.states {
-		for {
-			switch ps.states[i].Load() {
-			case slotEmpty:
-				if !ps.states[i].CompareAndSwap(slotEmpty, slotClosed) {
-					continue
-				}
-			case slotFull:
-				if !ps.states[i].CompareAndSwap(slotFull, slotBusy) {
-					continue
-				}
-				if count != i {
-					ps.items[count] = ps.items[i]
-					var zero T
-					ps.items[i] = zero
-				}
-				count++
-				ps.states[i].Store(slotClosed)
-			case slotBusy:
-				<-ps.wake
-				continue
-			case slotClosed:
-			}
-			break
-		}
-	}
-	clear(ps.items[count:])
-	if count == 0 {
-		return nil
-	}
-	return ps.items[:count:count]
-}
-
-// Close rejects new operations, waits for in-progress transfers, put hooks,
-// and factory calls, then returns retained items to the caller. Only
-// the winning call returns items and true; losing concurrent calls wait, then
-// return nil and false.
+// Close rejects new operations, waits for admitted transfers and callbacks,
+// and returns the retained items and true to a single caller. Concurrent
+// callers wait for the drain and return nil and false. Closing a zero-value
+// pool returns nil and false.
 //
-// Close runs no caller callbacks or allocations; the returned slice reuses pool
-// storage. Checked-out and rejected items remain caller-owned. Operations
-// overlapping Close either linearize first or return [ErrClosed]. The zero
-// value returns nil and false.
+// The returned slice reuses pool storage, has capacity equal to its length
+// and is nil when empty. A non-empty slice keeps the entire backing array
+// alive. Checked-out and rejected items remain caller-owned.
+// A callback that never finishes prevents shutdown from completing.
 func (p *Pool[T]) Close() ([]T, bool) {
-	if !p.state.CompareAndSwap(poolOpen, poolClosing) {
-		if p.state.Load() == poolClosing {
-			<-p.closeDone
-		}
+	ps := p.storage.Swap(nil)
+	if ps == nil {
+		p.closeDone.Wait()
 		return nil, false
 	}
-	ps := p.storage.Swap(nil)
-	ps.closing.Store(true)
-	items := ps.drain()
-	for ps.creating.Load() != 0 {
-		<-ps.wake
+	var count, base int
+	for i := range p.shards {
+		width := int(ps.width)
+		if i < ps.extra {
+			width++
+		}
+		shard := &ps.shards[i<<ps.shift]
+		var free, retained uint64
+		for {
+			free |= shard[empty].Swap(0)
+			retained |= shard[full].Swap(0)
+			if bits.OnesCount64(free|retained) == width {
+				break
+			}
+			ps.wait(shard)
+		}
+		for ; retained != 0; retained &= retained - 1 {
+			index := base + bits.TrailingZeros64(retained)
+			if count != index {
+				ps.items[count] = ps.items[index]
+				var zero T
+				ps.items[index] = zero
+			}
+			count++
+		}
+		base += width
 	}
-	p.state.Store(poolClosed)
-	close(p.closeDone)
-	return items, true
+	for ps.creating.Load() != 0 {
+		ps.wait(nil)
+	}
+	p.closeDone.Done()
+	if count == 0 {
+		return nil, true
+	}
+	return ps.items[:count:count], true
 }
 
 // Closed reports whether new operations are rejected.
@@ -460,18 +514,17 @@ func (p *Pool[T]) Closed() bool {
 	return p.storage.Load() == nil
 }
 
-// Len returns an approximate number of idle items. Len returns zero once
-// [Pool.Closed] reports true.
+// Len returns an approximate idle count, or zero once [Pool.Closed]
+// reports true. It reads one word per shard.
 func (p *Pool[T]) Len() int {
 	ps := p.storage.Load()
 	if ps == nil {
 		return 0
 	}
+	stride := 1 << ps.shift
 	var total int
-	for i := range ps.states {
-		if ps.states[i].Load() == slotFull {
-			total++
-		}
+	for i := range p.shards {
+		total += bits.OnesCount64(ps.shards[i*stride][full].Load())
 	}
 	return total
 }
