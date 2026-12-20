@@ -54,8 +54,8 @@ func TestNewErrors(t *testing.T) {
 
 	var nilHook func(int)
 	tests := []struct {
-		name string
 		opt  boundedpool.Option
+		name string
 	}{
 		{name: "nil", opt: nil},
 		{name: "shard factor", opt: boundedpool.WithShardFactor(0)},
@@ -97,6 +97,42 @@ func TestNewRepeatedHook(t *testing.T) {
 	}
 }
 
+func TestMustNew(t *testing.T) {
+	p := boundedpool.MustNew(8, newBuffer, boundedpool.WithNumShards(1), boundedpool.WithHookOnPut((*bytes.Buffer).Reset))
+	defer p.Close()
+
+	if p.Cap() != 8 || p.NumShards() != 1 {
+		t.Fatalf("capacity = %d, shards = %d, want 8 and 1", p.Cap(), p.NumShards())
+	}
+	buf, err := p.TryGet()
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf.WriteString("hello")
+	if err := p.TryPut(buf); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := p.TryGet(); err != nil || got != buf || got.Len() != 0 {
+		t.Fatalf("TryGet = (%v, %v), want the same empty buffer", got, err)
+	}
+}
+
+func TestMustNew_Panics(t *testing.T) {
+	check := func(want error, capacity int, factory func() int, opts ...boundedpool.Option) {
+		t.Helper()
+		defer func() {
+			t.Helper()
+			if got := recover(); got != want {
+				t.Errorf("MustNew panic = %v, want %v", got, want)
+			}
+		}()
+		boundedpool.MustNew(capacity, factory, opts...)
+	}
+	check(boundedpool.ErrInvalidCapacity, 0, newInt)
+	check(boundedpool.ErrInvalidFactory, 1, nil)
+	check(boundedpool.ErrInvalidOption, 1, newInt, nil)
+}
+
 func TestShardOptions(t *testing.T) {
 	p, err := boundedpool.New(64, newInt, boundedpool.WithNumShards(1), boundedpool.WithShardFactor(math.MaxInt))
 	if err != nil {
@@ -107,9 +143,9 @@ func TestShardOptions(t *testing.T) {
 		t.Fatalf("explicit count overridden by factor: %d", p.NumShards())
 	}
 	tests := []struct {
+		option   boundedpool.Option
 		name     string
 		capacity int
-		option   boundedpool.Option
 		want     int
 	}{
 		{name: "normalize", capacity: 10, option: boundedpool.WithNumShards(3), want: 4},
@@ -211,7 +247,7 @@ func TestReuseAfterConcurrentMiss(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		release := make(chan struct{})
 		var calls int
-		p, err := boundedpool.New(128, func() int {
+		p := boundedpool.MustNew(128, func() int {
 			calls++
 			return -1
 		}, boundedpool.WithNumShards(2), boundedpool.WithHookOnPut(func(item int) {
@@ -219,9 +255,6 @@ func TestReuseAfterConcurrentMiss(t *testing.T) {
 				<-release
 			}
 		}))
-		if err != nil {
-			t.Fatal(err)
-		}
 		defer p.Close()
 		if err := p.TryPut(1); err != nil {
 			t.Fatal(err)
@@ -255,10 +288,7 @@ func TestReuseAfterConcurrentMiss(t *testing.T) {
 }
 
 func TestConcurrentBursts(t *testing.T) {
-	p, err := boundedpool.New(129, newInt, boundedpool.WithNumShards(4))
-	if err != nil {
-		t.Fatal(err)
-	}
+	p := boundedpool.MustNew(129, newInt, boundedpool.WithNumShards(4))
 	defer p.Close()
 	for range 50 {
 		var got [8]int
@@ -284,6 +314,7 @@ func TestConcurrentBursts(t *testing.T) {
 		wg.Wait()
 		for i, v := range got {
 			if v == 0 {
+				var err error
 				got[i], err = p.TryGet()
 				if err != nil {
 					t.Fatal(err)
@@ -307,14 +338,11 @@ func TestReservedSlotDoesNotHideOtherItems(t *testing.T) {
 		t.Run(strconv.Itoa(capacity), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				release := make(chan struct{})
-				p, err := boundedpool.New(capacity, newInt, boundedpool.WithNumShards(2), boundedpool.WithHookOnPut(func(i int) {
+				p := boundedpool.MustNew(capacity, newInt, boundedpool.WithNumShards(2), boundedpool.WithHookOnPut(func(i int) {
 					if i == 0 {
 						<-release
 					}
 				}))
-				if err != nil {
-					t.Fatal(err)
-				}
 				go func() {
 					if err := p.TryPut(0); err != nil {
 						t.Error(err)
@@ -375,10 +403,10 @@ func TestTryGetTryPut(t *testing.T) {
 		t.Fatalf("factory calls = %d, want 2", created)
 	}
 
-	if err := pool.TryPut(first); err != nil {
+	if err = pool.TryPut(first); err != nil {
 		t.Fatalf("first TryPut error = %v", err)
 	}
-	if err := pool.TryPut(second); err != boundedpool.ErrUnavailable {
+	if err = pool.TryPut(second); err != boundedpool.ErrUnavailable {
 		t.Fatalf("full TryPut error = %v", err)
 	}
 	if pool.Len() != 1 {

@@ -23,15 +23,12 @@ import (
 )
 
 func main() {
-	pool, err := boundedpool.New(1024,
+	pool := boundedpool.MustNew(1024,
 		func() *bytes.Buffer {
 			return new(bytes.Buffer)
 		},
 		boundedpool.WithHookOnPut((*bytes.Buffer).Reset),
 	)
-	if err != nil {
-		panic(err)
-	}
 
 	buf, err := pool.TryGet()
 	if err != nil {
@@ -66,9 +63,11 @@ func main() {
 
 `New` allocates space for every slot up front. It rejects non-positive or unaddressable capacities with `ErrInvalidCapacity`, a nil factory with `ErrInvalidFactory`, and invalid options with `ErrInvalidOption`. Choose a capacity that fits available memory. The [Go runtime heap address limits](https://go.dev/src/runtime/malloc.go) are upper bounds. A smaller allocation can still exhaust memory.
 
+`MustNew` accepts the same arguments as `New` and panics with the original error if construction fails. Use `New` when the caller can handle configuration errors.
+
 ### Ownership and callbacks
 
-- A successful get gives the caller exclusive ownership. After a successful put, stop using the item until you get it back. Never put an item twice or copy a pool returned by `New`. Use pointers for values containing mutexes or atomics.
+- A successful get gives the caller exclusive ownership. After a successful put, stop using the item until you get it back. Never put an item twice or copy a pool returned by `New` or `MustNew`. Use pointers for values containing mutexes or atomics.
 - A rejected put leaves ownership with the caller and skips the hook. A nil item or nil factory result returns `ErrNilItem`, including typed nils inside interfaces. Non-nil empty slices and ordinary zero values are valid. A failed get returns the zero value.
 - Factories must return independently usable items. Hooks run after a slot is reserved and before publication. Both callbacks run synchronously, may be invoked concurrently, and control their own blocking and allocations. Avoid recursive operations and never call `Close` on the same pool from a callback.
 - If a callback panics or calls `runtime.Goexit`, the pool releases its reservation. Panics propagate. An interrupted hook leaves the item with the caller, including any changes already made.

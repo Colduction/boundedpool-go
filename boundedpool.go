@@ -27,7 +27,7 @@ var (
 	// storage exceeds the address space.
 	ErrInvalidCapacity = errors.New("boundedpool: invalid capacity")
 
-	// ErrInvalidFactory means the factory passed to [New] is nil.
+	// ErrInvalidFactory means the factory passed to [New] or [MustNew] is nil.
 	ErrInvalidFactory = errors.New("boundedpool: factory must not be nil")
 
 	// ErrInvalidOption means an [Option] is nil or invalid for this pool.
@@ -44,7 +44,7 @@ var (
 	ErrClosed = errors.New("boundedpool: closed")
 )
 
-// Option configures a [Pool] created by [New].
+// Option configures a [Pool] created by [New] or [MustNew].
 type Option func(*poolConfig) error
 
 type poolConfig struct {
@@ -55,7 +55,7 @@ type poolConfig struct {
 
 // Pool is a concurrent object pool. Capacity bounds idle items only.
 // The zero value is closed with zero capacity. Do not copy a pool
-// returned by [New].
+// returned by [New] or [MustNew].
 //
 // A successful get or put transfers exclusive ownership. A failed put
 // leaves the item with the caller. Never put the same item twice or use
@@ -247,6 +247,15 @@ func New[T any](capacity int, factory func() T, opts ...Option) (*Pool[T], error
 	p.closeDone.Add(1)
 	p.storage.Store(ps)
 	return p, nil
+}
+
+// MustNew creates a [Pool] like [New] and panics with any error [New] returns.
+func MustNew[T any](capacity int, factory func() T, opts ...Option) *Pool[T] {
+	p, err := New(capacity, factory, opts...)
+	if err != nil {
+		panic(err)
+	}
+	return p
 }
 
 func (ps *poolStorage[T]) claim(src int) (*poolShard, uint64, int) {
